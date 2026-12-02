@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fronomy"
+version = "0.2.0"
+description = "Economic Flight Controller: forward-guidance coordination for drone-swarm charging and airspace (research prototype)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+analysis = ["scipy>=1.10", "pandas>=2.0", "matplotlib>=3.7"]
+
+[tool.setuptools.packages.find]
+include = ["fronomy*"]
+
+[tool.setuptools.package-data]
+"fronomy.coord" = ["static/*.html"]
