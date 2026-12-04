@@ -88,8 +88,8 @@ class CoordinatorPolicy(Policy):
                 env.state[i], env.booked[i] = TO_HUB, False
             else:
                 env.depart_at[i], env.booked[i] = r["depart_at"], True
-        elif d == "reject":
-            # coordinator unavailable/refused: safe default is the operator's own nearest-hub rule
+        elif d in ("reject", "shadow_recorded"):
+            # coordinator unavailable/refused/shadow: safe default is the operator's own nearest-hub rule
             h = int(np.argmin(np.linalg.norm(env.hubs - env.pos[i], axis=1)))
             self._go(env, i, h)
             self.cl[i].call("/v1/dispatched", {"drone": self.ids[i], "hub": f"H{h}"}, t)

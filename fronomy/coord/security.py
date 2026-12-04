@@ -5,7 +5,7 @@ signatures. Production needs per-device asymmetric credentials, key rotation/rev
 hardware-backed attestation (dossier s.11). Signatures prove origin of a message, not that
 the sensed battery value is true.
 """
-import hashlib, hmac, json
+import hashlib, hmac, json, math
 
 
 def canonical(obj):
@@ -28,12 +28,15 @@ class Authenticator:
         key = self.keys.get(operator)
         if key is None:
             raise AuthError("unknown_operator")
-        if not hmac.compare_digest(sign(key, body), sig or ""):
+        if not isinstance(body, dict):
+            raise AuthError("bad_body")
+        if not isinstance(sig, str) or not hmac.compare_digest(sign(key, body), sig):
             raise AuthError("bad_signature")
-        if abs(now - body.get("ts", -1e18)) > self.max_skew:
+        ts = body.get("ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts) or abs(now - ts) > self.max_skew:
             raise AuthError("timestamp_skew")
         seq = body.get("seq")
-        if not isinstance(seq, int) or seq <= self.last_seq.get(operator, -1):
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= self.last_seq.get(operator, -1):
             raise AuthError("replay_or_out_of_order")
         self.last_seq[operator] = seq
 

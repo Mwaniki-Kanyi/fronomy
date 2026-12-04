@@ -10,7 +10,7 @@ class AuditLog:
     def __init__(self, path=None):
         self.path, self.entries = path, []
         if path and os.path.exists(path):
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 self.entries = [json.loads(l) for l in f if l.strip()]
 
     @property
@@ -22,8 +22,9 @@ class AuditLog:
         e["hash"] = _h(e)
         self.entries.append(e)
         if self.path:
-            with open(self.path, "a") as f:
+            with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(e, sort_keys=True) + "\n")
+                f.flush()
         return e
 
     @staticmethod
