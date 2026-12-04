@@ -18,6 +18,10 @@ def _dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
+def _is_num(v):
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+
 def _msg_hash(msg):
     return hashlib.sha256(canonical({k: v for k, v in msg.items() if k not in ("hash", "sig")}).encode()).hexdigest()
 
@@ -41,6 +45,7 @@ class Coordinator:
         self.res, self.res_of, self.next_rid = {}, {}, 1
         self.buckets, self.tbuckets = {}, {}
         self.guidance_msgs, self.version, self.last_issue = [], 0, -1e18
+        self._last_guidance_hash = "0" * 64
         self._shock_until = -1e18
         self.shadow = []
         self.deviations = []
@@ -78,10 +83,24 @@ class Coordinator:
             self.hubs[d["hub"]]["pads"] = d["pads"]
         elif kind == "ledger":
             self.ledger.apply(d)
+        elif kind == "guidance":
+            self.version = max(self.version, d["version"])
+            self._last_guidance_hash = d["hash"]
+        elif kind == "security":
+            ev = d.get("event")
+            if ev == "equivocation_proven":
+                self.equivocation_claims.add(d["version"])
+            drone = d.get("drone")
+            if drone:
+                if "strikes" in d:
+                    self.strikes[drone] = max(self.strikes.get(drone, 0), d["strikes"])
+                elif ev == "audit_violation":
+                    self.strikes[drone] = max(self.strikes.get(drone, 0), self.cfg.strikes_untrusted)
 
     @classmethod
     def recover(cls, entries, cfg, hubs, operators, drones, guidance_key, balances=None, pad_key=None):
-        """Rebuild reservations, capacities and the ledger after a restart by replaying the verified audit log.
+        """Rebuild reservations, capacities, ledger, guidance sequence/head, strikes and equivocation claims
+        by replaying the verified audit log.
         NOT recovered: telemetry (drones re-send), replay-protection counters, the promised price curve."""
         ok, bad = AuditLog.verify(entries)
         if not ok:
@@ -96,7 +115,9 @@ class Coordinator:
     # ------------------------------------------------------------------ telemetry and regimes
     def ingest_telemetry(self, drone, t, pos, batt, state, now, att=None):
         c = self.cfg
-        if not (0.0 <= batt <= 1.0) or not all(math.isfinite(x) for x in pos):
+        if (not _is_num(t) or not _is_num(batt) or not (0.0 <= batt <= 1.0)
+                or not isinstance(pos, (list, tuple)) or len(pos) != 2 or not all(_is_num(x) for x in pos)
+                or not isinstance(state, str) or (att is not None and not isinstance(att, str))):
             return self._reject_tel(drone, "malformed", now)
         attested = False
         if att is not None:
@@ -168,6 +189,8 @@ class Coordinator:
                 ends.append(e)
                 intervals.append((now, e))
         ends.sort()
+        if pads <= 0:
+            return [math.inf], intervals, proj
         if len(ends) > pads:
             ends = ends[len(ends) - pads:]
         free = ends + [now] * max(0, pads - len(ends))
@@ -176,7 +199,7 @@ class Coordinator:
         q.sort(key=lambda r: (r["tier"], r["promised_start"] if r["promised_start"] is not None else r["arr_est"]))
         for r in q:
             arr = r["arrived_t"] if r["status"] == "ARRIVED" else max(r["arr_est"], now)
-            start = max(arr, heapq.heappop(free)) if free else arr
+            start = max(arr, heapq.heappop(free))
             end = start + max(0.0, c.charge_target - r["b_arr"]) / c.charge_rate_per_s
             heapq.heappush(free, end)
             intervals.append((start, end))
@@ -198,7 +221,8 @@ class Coordinator:
             return {"decision": "reject", "reason": "stale_telemetry"}
         b, pos = tel["batt"], tel["pos"]
         d = {h: _dist(pos, v["pos"]) for h, v in self.hubs.items()}
-        near = min(d, key=d.get)
+        avail = [h for h, v in self.hubs.items() if v["pads"] > 0]
+        near = min(avail, key=d.get) if avail else min(d, key=d.get)
         floor = c.hard_reserve + c.safety_pad
         priv = self.privileged(drone)
         regime = self.regime(drone)
@@ -207,16 +231,17 @@ class Coordinator:
             arr = now + d[hub] / c.v_cruise
             _, iv, _ = self._schedule(hub, now)
             slot, price = self._price(hub, arr, iv)
+            mult = c.price.h2m_premium if priv else 1.0
             return {"decision": "go_now", "hub": hub, "emergency": priv, "tier": 0 if priv else 2, "regime": "critical",
                     "promised_start": None, "arr_est": arr, "b_arr": b - self.e_travel(d[hub]), "depart_at": now,
                     "demoted": not priv, "price": price, "slot": slot,
-                    "toll_est": price * c.price.h2m_premium * max(0.0, c.charge_target - b) / c.charge_rate_per_s / 60}
+                    "toll_est": price * mult * max(0.0, c.charge_target - b) / c.charge_rate_per_s / 60}
 
         if b <= self.e_travel(d[near]) + floor:
             return go_now(near)
         best = None
         tier = 1 if regime == "h2m" else 2
-        for h in self.hubs:
+        for h in avail:
             if self.e_travel(d[h]) + floor > b:
                 continue
             _, iv_all, _ = self._schedule(h, now)
@@ -236,7 +261,9 @@ class Coordinator:
         travel = dh / c.v_cruise
         slack_s = (b - self.e_travel(dh) - floor) / c.drain_cruise_per_s
         wait = start - arr
-        if tier == 2 and wait > c.max_projected_wait_s and slack_s > c.min_slack_for_defer_s:
+        # Avoid deferring a smoother whose battery would drop into h2m before retry, turning it into a bump.
+        if (tier == 2 and wait > c.max_projected_wait_s and slack_s > c.min_slack_for_defer_s
+                and b - c.drain_cruise_per_s * (c.defer_retry_s + travel) > c.b_crit + c.safety_pad):
             return {"decision": "defer", "retry_after_s": c.defer_retry_s, "projected_wait_s": wait, "hub": h}
         depart = max(now, min(start - travel, now + slack_s))
         mult = c.price.h2m_premium if tier == 1 else 1.0
@@ -333,24 +360,38 @@ class Coordinator:
 
     def depart_now(self, drone, now):
         rid = self.res_of.get(drone)
-        if rid and self.res[rid]["status"] == "BOOKED":
+        if not rid:
+            return False
+        st = self.res[rid]["status"]
+        if st == "BOOKED":
             self._set(rid, now, status="ENROUTE")
+            return True
+        return st == "ENROUTE"
 
     def arrived(self, drone, now, hub=None):
         if drone not in self.res_of and hub:
             self.dispatched(drone, hub, now)
         rid = self.res_of.get(drone)
-        if rid:
-            self._set(rid, now, status="ARRIVED", arrived_t=now)
-            for s in self.shadow:
-                if s["drone"] == drone and s["actual_hub"] is None:
-                    s["actual_hub"] = self.res[rid]["hub"]; s["arrived_t"] = now
+        if not rid:
+            return False
+        st = self.res[rid]["status"]
+        if st == "ARRIVED":
+            return True
+        if st not in ("BOOKED", "ENROUTE"):
+            return False
+        self._set(rid, now, status="ARRIVED", arrived_t=now)
+        for s in self.shadow:
+            if s["drone"] == drone and s["actual_hub"] is None:
+                s["actual_hub"] = self.res[rid]["hub"]; s["arrived_t"] = now
+        return True
 
     def charging_started(self, drone, now):
         rid = self.res_of.get(drone)
         if not rid:
-            return
+            return False
         r = self.res[rid]
+        if r["status"] not in ("BOOKED", "ENROUTE", "ARRIVED"):
+            return False
         if r["emergency"]:
             for o in self.res.values():
                 if o["hub"] == r["hub"] and o["status"] == "ARRIVED" and o["promised_start"] is not None \
@@ -375,17 +416,20 @@ class Coordinator:
         for s in self.shadow:
             if s["drone"] == drone and s.get("arrived_t") is not None and "actual_start" not in s:
                 s["actual_start"] = now
+        return True
 
     def pad_report(self, hub, drone, energy_kwh, now):
         """Pad-side meter (independent of the drone): energy actually delivered in the session."""
         rid = self.res_of.get(drone)
-        if rid and self.res[rid]["status"] == "CHARGING":
+        if rid and self.res[rid]["status"] == "CHARGING" and self.res[rid]["hub"] == hub:
             self._set(rid, now, pad_energy=float(energy_kwh))
+            return True
+        return False
 
     def charging_done(self, drone, now):
         rid = self.res_of.get(drone)
-        if not rid:
-            return
+        if not rid or self.res[rid]["status"] != "CHARGING":
+            return False
         r, c, op = self.res[rid], self.cfg, self.drone_op[drone]
         if r["price_lock"] is not None and r["actual_start"] is not None:
             minutes = (now - r["actual_start"]) / 60.0
@@ -403,8 +447,10 @@ class Coordinator:
                     self.strikes[drone] = self.strikes.get(drone, 0) + c.strikes_untrusted
                     self.counters["audit_violations"] += 1
                     self.log.append("security", {"event": "audit_violation", "drone": drone, "claimed_kwh": expected,
-                                                 "delivered_kwh": r["pad_energy"], "fine": fine}, now)
+                                                 "delivered_kwh": r["pad_energy"], "fine": fine,
+                                                 "strikes": self.strikes[drone]}, now)
         self._set(rid, now, status="DONE")
+        return True
 
     def priority_order(self, drones, now):
         """Service order for drones waiting at one hub: critical, then hand-to-mouth tier, then promised start."""
@@ -412,13 +458,19 @@ class Coordinator:
         for d in drones:
             r = self.res.get(self.res_of.get(d))
             tel = self.tel.get(d, {})
-            if r is not None and self.privileged(d) and tel.get("batt", 1.0) <= self.cfg.emergency_batt:
-                keys.append((0, tel.get("batt", 0.0)))
+            b = tel.get("batt", 1.0)
+            priv = self.privileged(d)
+            if r is not None and priv and b <= self.cfg.emergency_batt:
+                keys.append((0, b))
             elif r is None:
                 keys.append((2, now))
             else:
-                keys.append((r["tier"] if r["tier"] else 1,
-                             r["promised_start"] if r["promised_start"] is not None else (r["arrived_t"] or now)))
+                base_tier = r["tier"] if r["tier"] else 1
+                eff_tier = min(base_tier, 1) if (priv and b <= self.cfg.b_crit) else base_tier
+                if eff_tier == 1:
+                    keys.append((1, b))
+                else:
+                    keys.append((eff_tier, r["promised_start"] if r["promised_start"] is not None else (r["arrived_t"] or now)))
         return sorted(range(len(drones)), key=lambda i: keys[i])
 
     # ------------------------------------------------------------------ capacity faults and ticks
@@ -444,6 +496,11 @@ class Coordinator:
                     self._ledger({"op": "escrow_burn", "rid": r["rid"]}, now)     # Sybil / no-show cost
                 self.counters["no_show_releases"] += 1
                 self.log.append("commitment_exception", {"rid": r["rid"], "drone": r["drone"], "reason": "no_show"}, now)
+            elif r["status"] == "ARRIVED" and r["arrived_t"] is not None:
+                tel_t = self.tel.get(r["drone"], {}).get("t", r["arrived_t"])
+                if now - r["arrived_t"] > c.noshow_grace_s and now - tel_t > c.noshow_grace_s:
+                    self._set(r["rid"], now, status="CANCELLED", reason="lost_contact", escrowed=False)
+                    self.log.append("commitment_exception", {"rid": r["rid"], "drone": r["drone"], "reason": "lost_contact"}, now)
         if now >= self.last_issue + c.slot_s:
             self.publish_guidance(now)
 
@@ -468,7 +525,7 @@ class Coordinator:
             for s_, p_ in zip(slots, prices):
                 s_["price"] = round(p_, 6)
             hubs[h] = {"pads": v["pads"], "slots": slots}
-        prev = self.guidance_msgs[-1]["hash"] if self.guidance_msgs else "0" * 64
+        prev = self.guidance_msgs[-1]["hash"] if self.guidance_msgs else self._last_guidance_hash
         msg = {"version": self.version, "issued_at": now, "valid_until": now + c.slot_s, "prev": prev, "hubs": hubs,
                "merkle_root": merkle_root([canonical(hubs[h]).encode() for h in sorted(hubs)]),
                "exceptions": "emergency_priority, h2m_priority(compensated), capacity_fault, no_show_release (each logged)"}
@@ -476,6 +533,7 @@ class Coordinator:
         msg["sig"] = sign(self.gkey, {k: v for k, v in msg.items() if k != "sig"})
         self.guidance_msgs.append(msg)
         self.guidance_msgs = self.guidance_msgs[-200:]
+        self._last_guidance_hash = msg["hash"]
         self.last_issue = now
         self.log.append("guidance", {"version": self.version, "hash": msg["hash"]}, now)
         return msg
@@ -484,6 +542,9 @@ class Coordinator:
         """Two validly signed guidance messages with the same version but different content prove a broken
         promise; the claimant is rebated (chat s.3 attack 4). HMAC signing means any key holder could forge this:
         production needs asymmetric signatures."""
+        if not isinstance(a, dict) or not isinstance(b, dict) or not all(
+                k in m for m in (a, b) for k in ("version", "hash", "sig")):
+            return {"ok": False, "reason": "not_equivocation"}
         ok = (verify_guidance(a, self.gkey) and verify_guidance(b, self.gkey) and a["version"] == b["version"]
               and _msg_hash(a) == a["hash"] and _msg_hash(b) == b["hash"] and a["hash"] != b["hash"])
         if not ok:
@@ -498,8 +559,11 @@ class Coordinator:
 
     # ------------------------------------------------------------------ API surface
     def handle(self, path, env, now):
+        if not isinstance(env, dict):
+            self.counters["auth_rejected"] += 1
+            return {"ok": False, "reason": "bad_request"}
         try:
-            self.auth.verify(env.get("operator"), env.get("body", {}), env.get("sig"), now)
+            self.auth.verify(env.get("operator"), env.get("body"), env.get("sig"), now)
         except AuthError as e:
             self.counters["auth_rejected"] += 1
             self.log.append("security", {"event": "auth_rejected", "reason": str(e), "operator": env.get("operator")}, now)
@@ -508,14 +572,17 @@ class Coordinator:
         if path == "/v1/pad_report":
             if op != "PAD":
                 return {"ok": False, "reason": "forbidden"}
-            self.pad_report(b["hub"], b["drone"], b["energy_kwh"], now)
-            return {"ok": True}
+            hub, drone, ekwh = b.get("hub"), b.get("drone"), b.get("energy_kwh")
+            if not isinstance(hub, str) or hub not in self.hubs or not isinstance(drone, str) \
+                    or drone not in self.drone_op or not _is_num(ekwh) or ekwh < 0.0:
+                return {"ok": False, "reason": "malformed"}
+            return {"ok": self.pad_report(hub, drone, ekwh, now)}
         if op == "PAD":
             return {"ok": False, "reason": "forbidden"}
         if path == "/v1/equivocation_claim":
-            return self.claim_equivocation(op, b["a"], b["b"], now)
+            return self.claim_equivocation(op, b.get("a"), b.get("b"), now)
         drone = b.get("drone")
-        if self.drone_op.get(drone) != op:
+        if not isinstance(drone, str) or self.drone_op.get(drone) != op:
             self.log.append("security", {"event": "drone_not_owned", "operator": op, "drone": drone}, now)
             return {"ok": False, "reason": "forbidden"}
         if path == "/v1/telemetry":
@@ -523,19 +590,31 @@ class Coordinator:
             if not tb.allow(now):
                 self.counters["rate_limited"] += 1
                 return {"ok": False, "reason": "rate_limited"}
+            if not all(k in b for k in ("t", "pos", "batt", "state")):
+                return self._reject_tel(drone, "malformed", now)
             return self.ingest_telemetry(drone, b["t"], b["pos"], b["batt"], b["state"], now, b.get("att"))
         if path == "/v1/reserve":
             return {"ok": True, **self.request_charge(drone, now)}
         if path == "/v1/dispatched":
-            self.dispatched(drone, b["hub"], now); return {"ok": True}
+            hub = b.get("hub")
+            if not isinstance(hub, str) or hub not in self.hubs:
+                return {"ok": False, "reason": "unknown_hub"}
+            self.dispatched(drone, hub, now); return {"ok": True}
         if path == "/v1/depart":
-            self.depart_now(drone, now); return {"ok": True}
+            ok = self.depart_now(drone, now)
+            return {"ok": ok, **({} if ok else {"reason": "invalid_state"})}
         if path == "/v1/arrived":
-            self.arrived(drone, now, b.get("hub")); return {"ok": True}
+            hub = b.get("hub")
+            if hub is not None and (not isinstance(hub, str) or hub not in self.hubs):
+                return {"ok": False, "reason": "unknown_hub"}
+            ok = self.arrived(drone, now, hub)
+            return {"ok": ok, **({} if ok else {"reason": "invalid_state"})}
         if path == "/v1/charging_started":
-            self.charging_started(drone, now); return {"ok": True}
+            ok = self.charging_started(drone, now)
+            return {"ok": ok, **({} if ok else {"reason": "invalid_state"})}
         if path == "/v1/charging_done":
-            self.charging_done(drone, now); return {"ok": True}
+            ok = self.charging_done(drone, now)
+            return {"ok": ok, **({} if ok else {"reason": "invalid_state"})}
         return {"ok": False, "reason": "unknown_path"}
 
     # ------------------------------------------------------------------ reporting

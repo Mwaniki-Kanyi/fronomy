@@ -10,41 +10,50 @@ box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:en
 html{scroll-padding-top:env(safe-area-inset-top,0px)}
 body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 main{max-width:1100px;margin:0 auto;padding:14px}
-h1{font-size:18px;margin:0 0 2px}.sub{color:var(--mut);margin:0 0 12px;font-size:12.5px}
+h1{font-size:18px;margin:0 0 2px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.sub{color:var(--mut);margin:0 0 12px;font-size:12.5px}
+.badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid var(--bd);background:var(--card);color:var(--mut)}
+.badge.ok{color:var(--c3);border-color:var(--c3)}.badge.bad{color:var(--c2);border-color:var(--c2)}
 .grid{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px}
 @media(max-width:760px){.grid{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px;margin-bottom:12px}
 .card h2{font-size:13px;margin:0 0 8px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.mapwrap{position:relative}
 canvas{width:100%;aspect-ratio:1/1;display:block;border-radius:6px;background:var(--bg);border:1px solid var(--bd)}
+.tip{position:absolute;pointer-events:none;background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:4px 8px;font-size:11.5px;box-shadow:0 2px 8px rgba(0,0,0,.15);display:none;white-space:nowrap}
 .leg span{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:12px;color:var(--mut)}.leg i{width:9px;height:9px;border-radius:50%;display:inline-block}
 .ctl{display:flex;gap:8px;align-items:center;margin-top:8px}.ctl input{flex:1}
 button{background:var(--card);color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:4px 12px;cursor:pointer}
 .hub{margin-bottom:8px}.bar{display:flex;gap:3px;margin-top:3px}.pad{flex:1;height:14px;border-radius:3px;background:var(--bd)}.pad.on{background:var(--c3)}
 .q{display:flex;flex-wrap:wrap;gap:2px;margin-top:3px;min-height:10px}.q b{width:8px;height:8px;border-radius:2px;background:var(--c2)}
 .kpi{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.kpi div{background:var(--bg);border-radius:6px;padding:6px 8px}.kpi b{display:block;font-size:17px}.kpi span{color:var(--mut);font-size:11.5px}
+.curve-row{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px}.curve-row b{width:28px}
+.slots{display:flex;flex:1;gap:2px;align-items:flex-end;height:26px}.slot{flex:1;background:var(--c0);border-radius:2px 2px 0 0;min-height:3px;opacity:.85}
 table{border-collapse:collapse;width:100%;font-size:12.5px}th,td{padding:4px 6px;border-bottom:1px solid var(--bd);text-align:right}th:first-child,td:first-child{text-align:left}th{color:var(--mut);font-weight:600}
 .warn{font-size:12px;color:var(--mut);border-left:3px solid var(--c1);padding-left:8px}
 .tw{overflow-x:auto}
 </style></head><body><main>
-<h1>Economic Flight Controller <span id="mode" style="font-weight:400;color:var(--mut)"></span></h1>
+<h1>Economic Flight Controller <span id="mode" style="font-weight:400;color:var(--mut)"></span> <span id="auditbadge" class="badge" style="display:none"></span></h1>
 <p class="sub" id="sub"></p>
 <div class="grid"><div>
- <div class="card"><h2>Sector map (5 × 5 km)</h2><canvas id="cv" width="640" height="640"></canvas>
+ <div class="card"><h2>Sector map (5 × 5 km)</h2>
+  <div class="mapwrap"><canvas id="cv" width="640" height="640"></canvas><div id="tip" class="tip"></div></div>
   <div class="leg" style="margin-top:8px"><span><i style="background:var(--c0)"></i>mission</span><span><i style="background:var(--c1)"></i>to hub</span><span><i style="background:var(--c2)"></i>waiting</span><span><i style="background:var(--c3)"></i>charging</span><span><i style="background:var(--c4)"></i>lost</span></div>
   <div class="ctl" id="ctl"><button id="pp">Pause</button><input type="range" id="sl" min="0" value="0"><span id="tt"></span></div></div>
 </div><div>
  <div class="card"><h2>Charging hubs</h2><div id="hubs"></div></div>
+ <div class="card" id="curvecard" style="display:none"><h2>Forward guidance price curve</h2><div id="curves"></div></div>
  <div class="card"><h2>Coordinator</h2><div class="kpi" id="kpi"></div></div>
+ <div class="card" id="shadowcard" style="display:none"><h2>Shadow mode counterfactual report</h2><div class="kpi" id="shadowkpi"></div></div>
  <div class="card" id="sumcard" style="display:none"><h2>Benchmark summary (20 seeds, 1 h, 100 drones)</h2><div class="tw"><table id="sum"></table></div></div>
  <p class="warn">Advisory coordination layer only. Uncalibrated toy physics; not a flight-safety result. Hard safety constraints live outside this system.</p>
 </div></div></main>
 <script>
 const REPLAY=/*REPLAY_DATA*/null, SUMMARY=/*SUMMARY_DATA*/null;
-const COL=['--c0','--c1','--c2','--c3','--c4'],SN={mission:0,to_hub:1,waiting:2,charging:3,dead:4};
+const COL=['--c0','--c1','--c2','--c3','--c4'],SN={mission:0,to_hub:1,waiting:2,charging:3,dead:4},SNAME=['mission','to_hub','waiting','charging','lost'];
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 let frame=null,playing=true,idx=0;
 function norm(s){ // accept replay frames and live /v1/status
- const d=(s.drones||[]).map(x=>Array.isArray(x)?x:[x.x,x.y,SN[x.s]??0,x.b]);
+ const d=(s.drones||[]).map((x,i)=>Array.isArray(x)?[x[0],x[1],x[2],x[3],'D'+String(i).padStart(3,'0')]:[x.x,x.y,SN[x.s]??0,x.b,x.id]);
  return {...s,drones:d};}
 function draw(s){
  const cv=document.getElementById('cv'),g=cv.getContext('2d'),W=cv.width,k=W/5000;
@@ -52,7 +61,9 @@ function draw(s){
  for(let i=1;i<5;i++){g.beginPath();g.moveTo(i*W/5,0);g.lineTo(i*W/5,W);g.moveTo(0,i*W/5);g.lineTo(W,i*W/5);g.stroke();}
  (s.hubs||[]).forEach(h=>{const x=h.pos[0]*k,y=h.pos[1]*k;g.strokeStyle=css('--c3');g.lineWidth=2;g.beginPath();g.arc(x,y,50*k*3,0,7);g.stroke();
   g.fillStyle=css('--tx');g.font='12px system-ui';g.fillText(h.id,x-8,y-22);});
- s.drones.forEach(d=>{g.fillStyle=css(COL[d[2]]);g.globalAlpha=d[2]==3?.55:1;g.beginPath();g.arc(d[0]*k,d[1]*k,3.2,0,7);g.fill();});g.globalAlpha=1;}
+ s.drones.forEach(d=>{g.fillStyle=css(COL[d[2]]);g.globalAlpha=d[2]==3?.55:1;g.beginPath();g.arc(d[0]*k,d[1]*k,3.2,0,7);g.fill();
+  if(d[3]<=0.20&&d[2]<3){g.strokeStyle=css('--c2');g.lineWidth=1.2;g.beginPath();g.arc(d[0]*k,d[1]*k,5.5,0,7);g.stroke();}});
+ g.globalAlpha=1;}
 function panel(s){
  document.getElementById('hubs').innerHTML=(s.hubs||[]).map(h=>`<div class="hub"><b>${h.id}</b> <span style="color:var(--mut)">${h.charging}/${h.pads} pads · ${h.queued} queued</span>
   <div class="bar">${Array.from({length:h.pads},(_,i)=>`<div class="pad ${i<h.charging?'on':''}"></div>`).join('')}</div>
@@ -62,17 +73,55 @@ function panel(s){
   +k(s.ledger?Math.round(s.ledger.tolls):'–','tolls collected (tokens)')+k(s.ledger?Math.round(s.ledger.slashed):'–','slashed (tokens)')+k(s.curve?s.curve.commitment_penalty:'–','commitment penalty')
   +k(s.drones.filter(d=>d[2]==2).length,'waiting now')+k(s.drones.filter(d=>d[2]==3).length,'charging now')+k(s.drones.filter(d=>d[2]==4).length,'lost');
  document.getElementById('tt').textContent=s.t!=null?Math.round(s.t)+' s':'';}
+function renderGuidance(g){
+ const card=document.getElementById('curvecard');
+ if(!g||!g.hubs){card.style.display='none';return;}
+ card.style.display='';
+ const keys=Object.keys(g.hubs).sort();
+ document.getElementById('curves').innerHTML=keys.map(h=>{
+  const slots=g.hubs[h].slots||[],ps=slots.map(x=>x.price),mx=Math.max(2,...ps);
+  const bars=slots.map(x=>{const pct=Math.max(12,Math.round(x.price/mx*100));const col=x.price>1.5?'var(--c1)':x.price>3?'var(--c2)':'var(--c0)';
+   return `<div class="slot" style="height:${pct}%;background:${col}" title="slot price ${x.price.toFixed(2)} (${x.busy} busy)"></div>`;}).join('');
+  return `<div class="curve-row"><b>${h}</b><div class="slots">${bars}</div><span style="color:var(--mut);width:64px;text-align:right">${ps[0]!=null?ps[0].toFixed(2):'–'}→${ps.length?ps[ps.length-1].toFixed(2):'–'}</span></div>`;
+ }).join('');}
 function show(s){frame=norm(s);draw(frame);panel(frame);}
+const cv=document.getElementById('cv'),tip=document.getElementById('tip');
+cv.onmousemove=e=>{
+ if(!frame||!frame.drones.length){tip.style.display='none';return;}
+ const r=cv.getBoundingClientRect(),mx=(e.clientX-r.left)/r.width*5000,my=(e.clientY-r.top)/r.height*5000;
+ let best=null,bd=180*180;
+ for(const d of frame.drones){const dd=(d[0]-mx)**2+(d[1]-my)**2;if(dd<bd){bd=dd;best=d;}}
+ if(!best){tip.style.display='none';return;}
+ tip.style.display='block';tip.style.left=Math.min(r.width-140,e.clientX-r.left+10)+'px';tip.style.top=Math.max(4,e.clientY-r.top-26)+'px';
+ tip.textContent=`${best[4]} · ${SNAME[best[2]]||'?'} · ${Math.round(best[3]*100)}%`;};
+cv.onmouseleave=()=>{tip.style.display='none';};
 if(REPLAY){
  document.getElementById('mode').textContent='— replay';document.getElementById('sub').textContent='Replay of one simulated hour: 100 drones, 4 hubs × 5 pads, driven through the coordinator\u2019s signed API.';
  const sl=document.getElementById('sl');sl.max=REPLAY.length-1;sl.oninput=()=>{idx=+sl.value;show(REPLAY[idx])};
  document.getElementById('pp').onclick=e=>{playing=!playing;e.target.textContent=playing?'Pause':'Play'};
+ window.onkeydown=e=>{if(e.code==='Space'&&e.target.tagName!=='BUTTON'){e.preventDefault();document.getElementById('pp').click();}
+  else if(e.code==='ArrowRight'){playing=false;document.getElementById('pp').textContent='Play';idx=(idx+1)%REPLAY.length;sl.value=idx;show(REPLAY[idx]);}
+  else if(e.code==='ArrowLeft'){playing=false;document.getElementById('pp').textContent='Play';idx=(idx-1+REPLAY.length)%REPLAY.length;sl.value=idx;show(REPLAY[idx]);}};
  show(REPLAY[0]);setInterval(()=>{if(playing){idx=(idx+1)%REPLAY.length;sl.value=idx;show(REPLAY[idx]);}},180);
  if(SUMMARY){document.getElementById('sumcard').style.display='';const cols=Object.keys(SUMMARY.cols);
   document.getElementById('sum').innerHTML='<tr><th>Policy</th>'+cols.map(c=>`<th>${SUMMARY.cols[c]}</th>`).join('')+'</tr>'+
   SUMMARY.rows.map(r=>`<tr><td>${r.policy}</td>${cols.map(c=>`<td>${r[c]}</td>`).join('')}</tr>`).join('');}
 }else{
  document.getElementById('mode').textContent='— live';document.getElementById('ctl').style.display='none';
- const poll=()=>fetch('/v1/status').then(r=>r.json()).then(s=>{document.getElementById('sub').textContent='Mode: '+s.mode+' · pushed telemetry only; polling every 2 s';show(s)}).catch(()=>{});
+ const k=(a,b)=>`<div><b>${a}</b><span>${b}</span></div>`;
+ const poll=()=>{
+  fetch('/v1/status').then(r=>r.json()).then(s=>{
+   document.getElementById('sub').textContent='Mode: '+s.mode+' · pushed telemetry only; polling every 2 s';show(s);
+   const sc=document.getElementById('shadowcard');
+   if(s.mode==='shadow'){sc.style.display='';fetch('/v1/shadow/report').then(r=>r.json()).then(rep=>{
+    document.getElementById('shadowkpi').innerHTML=rep.n?k(rep.n,'observations')+k(Math.round(rep.hub_agreement*100)+'%','hub agreement')+k(rep.estimated_avoidable_wait_s.toFixed(1)+' s','est. avoidable wait'):'<span style="color:var(--mut);font-size:12px">'+(rep.note||'waiting for observations')+'</span>';
+   }).catch(()=>{});}else{sc.style.display='none';}
+  }).catch(()=>{});
+  fetch('/v1/guidance').then(r=>r.json()).then(renderGuidance).catch(()=>{});
+  fetch('/v1/audit/verify').then(r=>r.json()).then(v=>{
+   const b=document.getElementById('auditbadge');b.style.display='inline-block';
+   b.className='badge '+(v.ok?'ok':'bad');
+   b.textContent=v.ok?`audit chain OK (${v.entries})`:`audit chain BAD @${v.first_bad}`;
+  }).catch(()=>{});};
  poll();setInterval(poll,2000);}
 </script></body></html>
